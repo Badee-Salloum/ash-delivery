@@ -4,6 +4,7 @@
   "private": true,
   "description": "Android shell for the ASH driver PWA. Its only job is the location foreground service.",
   "scripts": {
+    "test": "node test/session.mjs",
     "platform": "cap add android",
     "apply-native": "node apply-native.mjs",
     "sync": "cap sync android"

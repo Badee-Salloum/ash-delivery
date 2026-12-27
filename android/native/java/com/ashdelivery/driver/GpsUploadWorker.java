@@ -58,7 +58,6 @@ public final class GpsUploadWorker extends Worker {
             store.fillMissingOrigin(GpsFixStore.configuredOrigin(context));
             store.prune();
             List<GpsFixStore.Assignment> assignments = store.pendingAssignments();
-            boolean retry = false;
             for (GpsFixStore.Assignment assignment : assignments) {
                 SharedPreferences prefs = context.getSharedPreferences(TrackerService.PREFS, Context.MODE_PRIVATE);
                 // Foreground capture may begin while start-package is still a draft. The server
@@ -68,30 +67,31 @@ public final class GpsUploadWorker extends Worker {
                 String serviceState = TrackerService.serviceRunning &&
                         assignment.shiftId.equals(TrackerService.activeShiftId) ? "running" :
                         sameActive ? "unknown" : "stopped";
-                GpsUploader.sendDiagnostics(context, store, assignment.shiftId, assignment.origin, serviceState);
+                GpsUploader uploader = new GpsUploader(context, store, assignment.shiftId, assignment.origin);
+                if (!uploader.verifyOwner()) continue;
                 // Bound each invocation. WorkManager can stop a worker that runs too long; the
                 // remaining points will be retried without losing their original capture time.
                 for (int batch = 0; batch < 5; batch++) {
-                    GpsUploader.Outcome outcome = GpsUploader.flushOnce(
-                            context, store, assignment.shiftId, assignment.origin);
-                    if (outcome == GpsUploader.Outcome.COMPLETE) break;
-                    if (outcome == GpsUploader.Outcome.PARTIAL) continue;
-                    retry = true;
-                    break;
+                    GpsUploader.Outcome outcome = uploader.flushOnce();
+                    if (outcome != GpsUploader.Outcome.PARTIAL) break;
                 }
                 // Report the new queue size and upload time even if this was the final batch.
                 int reportVersion = store.reportVersion(assignment.shiftId);
-                if (GpsUploader.sendDiagnostics(context, store, assignment.shiftId, assignment.origin, serviceState)) {
+                if (uploader.sendDiagnostics(serviceState)) {
                     store.markReported(assignment.shiftId, reportVersion);
                 }
             }
-            // An exclusively provisional queue is intentionally held, not a failed upload.
+            // Provisional and auth-paused assignments stay durable. Login kicks a new worker.
+            // Only a transient error or a remaining batch needs a WorkManager retry.
             SharedPreferences prefs = context.getSharedPreferences(TrackerService.PREFS, Context.MODE_PRIVATE);
             String provisionalId = prefs.getString(TrackerService.KEY_PROVISIONAL_SHIFT_ID, null);
             for (GpsFixStore.Assignment assignment : store.pendingAssignments()) {
-                if (!assignment.shiftId.equals(provisionalId)) { retry = true; break; }
+                if (!assignment.shiftId.equals(provisionalId)
+                        && !new GpsUploader(context, store, assignment.shiftId, assignment.origin).paused()) {
+                    return Result.retry();
+                }
             }
-            return retry ? Result.retry() : Result.success();
+            return Result.success();
         } catch (Exception error) {
             store.recordFailure("worker_error");
             return Result.retry();

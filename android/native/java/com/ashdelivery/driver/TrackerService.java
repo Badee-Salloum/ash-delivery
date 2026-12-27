@@ -21,7 +21,6 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
-import android.webkit.CookieManager;
 
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
@@ -36,15 +35,8 @@ import com.google.android.gms.location.LocationResult;
 import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.Priority;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -259,7 +251,7 @@ public class TrackerService extends Service {
          * intent (memory kill) or a BootReceiver restart can land here in exactly that state, and an
          * uncaught throw crash-loops a START_STICKY service. Gate first, then guard.
          */
-        if (!hasLocationPermission()) {
+        if (!canCapture(this)) {
             forget();
             stopSelf();
             return START_NOT_STICKY;
@@ -481,9 +473,8 @@ public class TrackerService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         if (!stopped && shiftId != null && origin != null) {
             Intent restart = new Intent(getApplicationContext(), TrackerService.class);
-            restart.putExtra(EXTRA_SHIFT_ID, shiftId);
-            restart.putExtra(EXTRA_ORIGIN, origin);
-            int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE;
+            // Read the current saved assignment on delivery. A logout may clear it meanwhile.
+            int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
             PendingIntent pending = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                     ? PendingIntent.getForegroundService(this, 42, restart, flags)
                     : PendingIntent.getService(this, 42, restart, flags);
@@ -535,9 +526,9 @@ public class TrackerService extends Service {
         GpsUploadWorker.kickNow(this);
     }
 
-    private boolean hasLocationPermission() {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    static boolean canCapture(Context context) {
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
     /**
@@ -573,7 +564,6 @@ public class TrackerService extends Service {
     private void updateNotice(long nowElapsedMs) {
         int next;
         if (storageFailed) next = R.string.tracking_storage_failed;
-        else if (!"precise".equals(AshTrackerPlugin.permissionLabel(this))) next = R.string.tracking_permission_lost;
         else if (!AshTrackerPlugin.locationEnabled(this)) next = R.string.tracking_location_disabled;
         else if (nowElapsedMs - lastFixElapsedMs > 2 * 60_000L) next = R.string.tracking_no_fix;
         else if ("offline".equals(GpsUploader.networkLabel(this))) next = R.string.tracking_offline;
@@ -602,8 +592,6 @@ public class TrackerService extends Service {
             int reason;
             if (storageFailed || prefs.getLong("lastStorageFailureAtMs:" + id, 0L) > captured)
                 reason = R.string.tracking_alert_storage_failed;
-            else if (!"precise".equals(AshTrackerPlugin.permissionLabel(this)))
-                reason = R.string.tracking_alert_permission_lost;
             else if (!AshTrackerPlugin.locationEnabled(this))
                 reason = R.string.tracking_alert_location_disabled;
             else reason = R.string.tracking_alert_no_fix;
@@ -731,33 +719,32 @@ public class TrackerService extends Service {
         if (lock != null) {
             try { lock.acquire(45_000L); } catch (Exception ignored) { lock = null; }
         }
+        GpsUploader uploader = new GpsUploader(this, fixStore, id, base);
         try {
-            if (provisional) {
-                // The service was started while the shift was still draft. A draft has no GPS
-                // capture window yet, and the ordinary status/ingest path would stop this service.
-                // If the start-package response was lost, the status poll promotes it once the
-                // server records driver confirmation, even with the WebView closed.
-                long now = SystemClock.elapsedRealtime();
-                if (lastStatusCheckElapsedMs == 0 || now - lastStatusCheckElapsedMs >= STATUS_INTERVAL_MS) {
-                    lastStatusCheckElapsedMs = now;
-                    String status = GpsUploader.provisionalShiftStatus(this, id, base);
-                    if ("live".equals(status)) activateUploads(id);
-                    else if ("ended".equals(status)) stopEndedShift(id);
+            long now = SystemClock.elapsedRealtime();
+            boolean statusDue = lastStatusCheckElapsedMs == 0 || now - lastStatusCheckElapsedMs >= STATUS_INTERVAL_MS;
+            if (statusDue) {
+                lastStatusCheckElapsedMs = now;
+                GpsUploader.ShiftStatus status = uploader.status();
+                if (status == GpsUploader.ShiftStatus.ENDED ||
+                        (!provisional && status == GpsUploader.ShiftStatus.DRAFT)) {
+                    stopEndedShift(id);
+                    return;
                 }
-                if (provisional || stopped) return;
+                if (provisional && status == GpsUploader.ShiftStatus.LIVE) activateUploads(id);
             }
-            GpsUploader.Outcome outcome = GpsUploader.flushOnce(this, fixStore, id, base);
+            if (provisional || stopped || uploader.paused()) return;
+            if (!statusDue && !uploader.verifyOwner()) return;
+            GpsUploader.Outcome outcome = uploader.flushOnce();
             if (outcome == GpsUploader.Outcome.SHIFT_OVER) {
                 stopEndedShift(id);
                 return;
             }
-            long now = SystemClock.elapsedRealtime();
-            if (lastStatusCheckElapsedMs == 0 || now - lastStatusCheckElapsedMs >= STATUS_INTERVAL_MS) {
-                lastStatusCheckElapsedMs = now;
-                GpsUploader.sendDiagnostics(this, fixStore, id, base, "running");
-                if (!GpsUploader.isShiftLive(this, id, base)) stopEndedShift(id);
-            }
+            if (statusDue && outcome != GpsUploader.Outcome.AUTH_REQUIRED) uploader.sendDiagnostics("running");
         } finally {
+            // Stop only this device's service on auth loss. Login can start it again, and the
+            // queue remains in SQLite. An obsolete HTTP response cannot stop a renewed session.
+            if (!stopped && uploader.deniedForCurrentSession()) stopEndedShift(id);
             if (lock != null && lock.isHeld()) {
                 try { lock.release(); } catch (Exception ignored) {}
             }

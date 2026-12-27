@@ -51,13 +51,11 @@ let manifest = readFileSync(manifestPath, 'utf8')
  * Ordinary tracking uses only foreground (in-use) location: the service is started from the shift
  * screen, which is by definition visible. `ACCESS_BACKGROUND_LOCATION` is added ONLY so tracking can
  * come back on its own after a REBOOT — `BootReceiver` starts the service with no UI, which the
- * platform permits only with that grant. The plugin asks for it once and never gates the service on
- * it (`AshTrackerPlugin.afterForeground`), so a decline costs nothing but the post-reboot restart.
- *
- * `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` lets the app ask, once, to be exempted from OEM battery
- * killers — the biggest real cause of a stopped tracker in the field. `RECEIVE_BOOT_COMPLETED` is
- * what lets `BootReceiver` hear the reboot at all.
+ * platform permits only with that grant. The app never requests a tracking grant or
+ * battery exemption.
  */
+// Reapplying to a previously generated platform must drop the obsolete exemption request.
+manifest = manifest.replace(/\s*<uses-permission android:name="android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"\s*\/>/g, '')
 const permissions = [
   'android.permission.INTERNET',
   'android.permission.ACCESS_NETWORK_STATE',
@@ -67,7 +65,6 @@ const permissions = [
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_LOCATION',
   'android.permission.POST_NOTIFICATIONS',
-  'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.RECEIVE_BOOT_COMPLETED',
   // Held only across each upload, so the CPU cannot suspend mid-POST and freeze the socket.
   'android.permission.WAKE_LOCK',
@@ -145,8 +142,8 @@ gradle = gradle.replace(/applicationId\s+"com\.ashdelivery\.driver(?:\.diagnosti
   `applicationId "${installedAppId}"`)
 
 // A monotonically increasing Android build code lets the server identify the native capability.
-gradle = gradle.replace(/versionCode\s+\d+/, 'versionCode 6')
-gradle = gradle.replace(/versionName\s+"[^"]+"/, 'versionName "4.1.0"')
+gradle = gradle.replace(/versionCode\s+\d+/, 'versionCode 8')
+gradle = gradle.replace(/versionName\s+"[^"]+"/, 'versionName "4.3.0"')
 writeFileSync(gradlePath, gradle)
 
 const stringsPath = join(main, 'res', 'values', 'strings.xml')

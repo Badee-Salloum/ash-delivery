@@ -2,11 +2,9 @@ package com.ashdelivery.driver;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.location.LocationManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.os.Build;
 import android.webkit.CookieManager;
 
 import org.json.JSONArray;
@@ -28,9 +26,72 @@ import java.util.Map;
 final class GpsUploader {
     enum Outcome { COMPLETE, PARTIAL, RETRY, SHIFT_OVER, AUTH_REQUIRED }
     static final int BATCH_SIZE = 500;
-    private GpsUploader() {}
+    static final String WAIT_FOR_LOGIN = "gpsWaitForLogin";
 
-    static Outcome flushOnce(Context context, GpsFixStore store, String shiftId, String origin) {
+    static void verifiedLogin(Context context) {
+        synchronized (GpsUploadSession.class) {
+            context.getSharedPreferences(TrackerService.PREFS, Context.MODE_PRIVATE)
+                    .edit().remove(WAIT_FOR_LOGIN).apply();
+            GpsUploadSession.afterLogin();
+        }
+    }
+
+    private final Context context;
+    private final GpsFixStore store;
+    private final String shiftId;
+    private final String origin;
+    private final String url;
+    private final GpsUploadSession session;
+
+    GpsUploader(Context context, GpsFixStore store, String shiftId, String origin) {
+        this.context = context;
+        this.store = store;
+        this.shiftId = shiftId;
+        this.origin = origin;
+        this.url = origin + "/api/shifts/" + shiftId + "/gps";
+        session = !origin.isEmpty() && origin.equals(GpsFixStore.configuredOrigin(context))
+                ? currentSession() : null;
+    }
+
+    private GpsUploadSession currentSession() {
+        synchronized (GpsUploadSession.class) {
+            String cookies = null;
+            try { cookies = CookieManager.getInstance().getCookie(url); }
+            catch (Exception unavailable) { /* An unavailable cookie jar cannot authorize a request. */ }
+            boolean waiting = context.getSharedPreferences(TrackerService.PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(WAIT_FOR_LOGIN, false);
+            return GpsUploadSession.current(origin, cookies, waiting);
+        }
+    }
+
+    /** A changed session cannot inherit this uploader's grant, denials, or sliding cookie. */
+    boolean paused() {
+        return session == null || session.paused(shiftId) || currentSession() != session;
+    }
+
+    boolean deniedForCurrentSession() {
+        return session == null || (session.paused(shiftId) && currentSession() == session);
+    }
+
+    private int responseCode(HttpURLConnection connection) throws Exception {
+        int status = connection.getResponseCode();
+        session.recordResponse(shiftId, status);
+        if (status == 401) {
+            // Remember only the pause across worker/process restarts. A delayed 401 must not
+            // block a newer login, even when recovery kept the same cookie.
+            synchronized (GpsUploadSession.class) {
+                if (currentSession() != session) return status;
+                context.getSharedPreferences(TrackerService.PREFS, Context.MODE_PRIVATE)
+                        .edit().putBoolean(WAIT_FOR_LOGIN, true).apply();
+            }
+            store.recordFailure("session_required");
+        }
+        return status;
+    }
+
+    Outcome flushOnce() {
+        if (paused()) return Outcome.AUTH_REQUIRED;
+        if (!session.canPost(shiftId)) return Outcome.RETRY;
         List<GpsFixStore.Fix> sending = store.batch(shiftId, origin, BATCH_SIZE);
         if (sending.isEmpty()) return Outcome.COMPLETE;
         if ("offline".equals(networkLabel(context))) return Outcome.RETRY;
@@ -45,7 +106,6 @@ final class GpsUploader {
             return Outcome.RETRY;
         }
 
-        String url = origin + "/api/shifts/" + shiftId + "/gps";
         HttpURLConnection connection = null;
         try {
             connection = open(url, "POST");
@@ -54,11 +114,8 @@ final class GpsUploader {
             try (OutputStreamWriter out = new OutputStreamWriter(connection.getOutputStream(), "UTF-8")) {
                 out.write(body.toString());
             }
-            int status = connection.getResponseCode();
-            if (status == 401 || status == 403) {
-                store.recordFailure("session_required");
-                return Outcome.AUTH_REQUIRED;
-            }
+            int status = responseCode(connection);
+            if (paused()) return Outcome.AUTH_REQUIRED;
             if (status == 409) {
                 store.recordFailure("shift_not_live");
                 return Outcome.SHIFT_OVER;
@@ -106,49 +163,40 @@ final class GpsUploader {
         }
     }
 
-    static boolean isShiftLive(Context context, String shiftId, String origin) {
-        if ("offline".equals(networkLabel(context))) return true;
-        HttpURLConnection connection = null;
-        String url = origin + "/api/shifts/" + shiftId + "/gps/status";
-        try {
-            connection = open(url, "GET");
-            int code = connection.getResponseCode();
-            if (code == 404 || code == 409) return false;
-            if (code != 200) return true;
-            writeBackCookies(url, connection);
-            return new JSONObject(readBody(connection)).optBoolean("live", true);
-        } catch (Exception error) {
-            return true; // Offline is never evidence that the shift ended.
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
-    }
-
-    /** Resolve a pre-confirmation tracker after a lost start-package response or WebView exit.
-     * Draft and network/auth failures keep its SQLite capture running without uploading.
+    /** Check ownership without disclosing any stored location. A closed shift may still
+     * accept fixes captured during its window. Offline and 5xx are never evidence of closure.
      */
-    static String provisionalShiftStatus(Context context, String shiftId, String origin) {
-        if ("offline".equals(networkLabel(context))) return "unknown";
+    enum ShiftStatus { UNKNOWN, LIVE, DRAFT, ENDED }
+
+    ShiftStatus status() {
+        if (paused() || "offline".equals(networkLabel(context))) return ShiftStatus.UNKNOWN;
         HttpURLConnection connection = null;
-        String url = origin + "/api/shifts/" + shiftId + "/gps/status";
         try {
-            connection = open(url, "GET");
-            int code = connection.getResponseCode();
-            if (code == 404 || code == 409) return "ended";
-            if (code != 200) return "unknown";
-            writeBackCookies(url, connection);
+            connection = open(url + "/status", "GET");
+            int code = responseCode(connection);
+            if (code == 409) return ShiftStatus.ENDED;
+            if (code != 200 || paused()) return ShiftStatus.UNKNOWN;
             JSONObject response = new JSONObject(readBody(connection));
-            if (!response.has("live")) return "unknown";
-            if (response.optBoolean("live", false)) return "live";
-            return "draft".equals(response.optString("state")) ? "draft" : "ended";
+            session.recordOwner(shiftId, Boolean.TRUE.equals(response.opt("ownedByCurrentDriver")));
+            if (paused() || !response.has("live")) return ShiftStatus.UNKNOWN;
+            writeBackCookies(url, connection);
+            if (response.optBoolean("live", false)) return ShiftStatus.LIVE;
+            return "draft".equals(response.optString("state")) ? ShiftStatus.DRAFT : ShiftStatus.ENDED;
         } catch (Exception error) {
-            return "unknown";
+            return ShiftStatus.UNKNOWN;
         } finally {
             if (connection != null) connection.disconnect();
         }
     }
 
-    static boolean sendDiagnostics(Context context, GpsFixStore store, String shiftId, String origin, String serviceState) {
+    boolean verifyOwner() {
+        if (paused()) return false;
+        if (!session.canPost(shiftId)) status();
+        return !paused() && session.canPost(shiftId);
+    }
+
+    boolean sendDiagnostics(String serviceState) {
+        if (paused() || !session.canPost(shiftId)) return false;
         HttpURLConnection connection = null;
         try {
             if ("offline".equals(networkLabel(context))) return false;
@@ -158,12 +206,8 @@ final class GpsUploader {
             body.put("appBuild", AshTrackerPlugin.appBuild(context));
             body.put("observedAtMs", System.currentTimeMillis());
             body.put("service", serviceState);
-            body.put("permission", AshTrackerPlugin.permissionLabel(context));
-            body.put("locationEnabled", AshTrackerPlugin.locationEnabled(context));
-            body.put("backgroundPermission", AshTrackerPlugin.backgroundPermission(context));
-            body.put("notificationPermission", AshTrackerPlugin.notificationPermission(context));
-            body.put("batteryOptimizationExempt", AshTrackerPlugin.batteryOptimizationExempt(context));
-            body.put("autostartAcknowledged", AshTrackerPlugin.autostartAcknowledged(context));
+            body.put("permission", "unknown");
+            body.put("locationEnabled", JSONObject.NULL);
             body.put("network", networkLabel(context));
             body.put("pendingCount", queue.optInt("pendingCount", 0));
             body.put("lastCapturedAtMs", nullablePositive(prefs.getLong("lastCapturedAtMs:" + shiftId, 0)));
@@ -173,15 +217,14 @@ final class GpsUploader {
             body.put("droppedStorage", prefs.getInt("storageFailedCount:" + shiftId, 0));
             body.put("rejectionReasons", queue.optJSONObject("rejectionReasons") == null
                     ? new JSONObject() : queue.optJSONObject("rejectionReasons"));
-            String url = origin + "/api/shifts/" + shiftId + "/gps/diagnostics";
-            connection = open(url, "POST");
+            connection = open(url + "/diagnostics", "POST");
             connection.setDoOutput(true);
             connection.setRequestProperty("content-type", "application/json");
             try (OutputStreamWriter out = new OutputStreamWriter(connection.getOutputStream(), "UTF-8")) {
                 out.write(body.toString());
             }
-            int status = connection.getResponseCode();
-            if (status >= 200 && status < 300) {
+            int status = responseCode(connection);
+            if (status >= 200 && status < 300 && !paused()) {
                 writeBackCookies(url, connection);
                 return true;
             }
@@ -213,13 +256,15 @@ final class GpsUploader {
         } catch (Exception error) { return "unknown"; }
     }
 
-    private static HttpURLConnection open(String url, String method) throws Exception {
+    private HttpURLConnection open(String url, String method) throws Exception {
+        if (paused()) throw new IllegalStateException("Session changed");
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         connection.setRequestMethod(method);
         connection.setConnectTimeout(15_000);
         connection.setReadTimeout(20_000);
-        String cookie = CookieManager.getInstance().getCookie(url);
-        if (cookie != null) connection.setRequestProperty("cookie", cookie);
+        connection.setInstanceFollowRedirects(false);
+        connection.setUseCaches(false);
+        connection.setRequestProperty("cookie", session.cookie);
         return connection;
     }
 
@@ -232,7 +277,8 @@ final class GpsUploader {
         return body.toString();
     }
 
-    private static void writeBackCookies(String url, HttpURLConnection connection) {
+    private void writeBackCookies(String url, HttpURLConnection connection) {
+        if (paused()) return;
         try {
             Map<String, List<String>> headers = connection.getHeaderFields();
             if (headers == null) return;
