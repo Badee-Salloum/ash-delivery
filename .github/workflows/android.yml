@@ -1,17 +1,5 @@
-# Build the driver's Android shell.
-#
-# Manual only. This is not part of the PR gate: the shell changes rarely — a UI fix still ships by
-# web deploy and a driver tapping «تحديث», because the APK loads the deployed site rather than
-# bundling it — and an Android toolchain on every pull request would cost minutes to prove nothing.
-#
-# It also exists because nobody on this project has the Android SDK installed. The APK is produced
-# here, downloaded from the run, and sideloaded onto the handsets.
 name: android
-
 on:
-  # `workflow_dispatch` alone is not enough: GitHub only offers it once the workflow file is on the
-  # DEFAULT branch, and this lives on a feature branch. The push trigger is what makes the APK
-  # buildable today, and it is scoped so ordinary work never pays for an Android toolchain.
   push:
     paths:
       - 'android/**'
@@ -19,100 +7,110 @@ on:
   workflow_dispatch:
     inputs:
       driverUrl:
-        description: 'Which deployment the shell loads'
+        description: 'Official driver origin (must match the installed WebView)'
         required: true
         default: 'https://ash-driver.vercel.app'
 
+permissions:
+  contents: read
+
 jobs:
   apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ASH_DRIVER_URL: https://ash-driver.vercel.app
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '21'
-
-      - uses: android-actions/setup-android@v3
-        with:
-          # The action's old default also requested the retired SDK package named `tools`.
-          # Platform tools are all Capacitor/Gradle needs; Gradle installs its pinned SDK itself.
-          packages: platform-tools
-
-      - name: install capacitor
-        working-directory: android
-        run: npm install
-
-      # The platform is generated, never committed: `cap add android` writes a few thousand files
-      # that nobody would review. What the repository holds is only what we wrote — native Java
-      # files, two string resources, an offline page and the script that places them.
-      - name: generate the android platform
+      - name: Generate the Android platform and check the installed identity
         working-directory: android
         env:
-          ASH_DRIVER_URL: ${{ inputs.driverUrl || 'https://ash-driver.vercel.app' }}
-        run: npx cap add android
-
-      - name: apply our native sources
-        working-directory: android
-        run: node apply-native.mjs
-
-      - name: assemble debug for source validation
+          REQUESTED_URL: ${{ inputs.driverUrl || 'https://ash-driver.vercel.app' }}
+        run: |
+          set -euo pipefail
+          test "$REQUESTED_URL" = "$ASH_DRIVER_URL"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          printf '%s\n' "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          sdkmanager --install platform-tools "platforms;android-36" "build-tools;36.0.0" >/dev/null
+          npm ci
+          npm test
+          npx --no-install cap add android
+          node apply-native.mjs
+          jq -e '.appId == "com.ashdelivery.driver.diagnostic" and .server.url == env.ASH_DRIVER_URL' android/app/src/main/assets/capacitor.config.json
+      - name: Assemble debug for source validation
         if: github.event_name == 'push'
         working-directory: android/android
         run: ./gradlew --no-daemon assembleDebug
-
-      - name: prepare persistent release signing
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: ash-driver-debug-build-check
+          path: android/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Prepare unsigned release and isolated instrumented test
         if: github.event_name == 'workflow_dispatch'
-        working-directory: android/android
+        working-directory: android
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
+            https://github.com/Badee-Salloum/ash-delivery/releases/download/driver-android-v4.1.0/ash-driver-v4.1.0-signed.apk -o "$RUNNER_TEMP/old.apk"
+          echo "88894c9d71302360984797334d7e7a8220d88d460105a71dd6949d380cd91f83  $RUNNER_TEMP/old.apk" | sha256sum -c -
+          bash test/upgrade/build-probe.sh "$RUNNER_TEMP/test-unsigned.apk"
+          cd android
+          ./gradlew --no-daemon assembleRelease
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/app-unsigned.apk"
+      - name: Sign on the ephemeral runner without passing secrets to Gradle
+        if: github.event_name == 'workflow_dispatch'
         env:
           ASH_ANDROID_KEYSTORE_B64: ${{ secrets.ASH_ANDROID_KEYSTORE_B64 }}
           ASH_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ASH_ANDROID_KEYSTORE_PASSWORD }}
           ASH_ANDROID_KEY_ALIAS: ${{ secrets.ASH_ANDROID_KEY_ALIAS }}
           ASH_ANDROID_KEY_PASSWORD: ${{ secrets.ASH_ANDROID_KEY_PASSWORD }}
         run: |
-          test -n "$ASH_ANDROID_KEYSTORE_B64"
-          test -n "$ASH_ANDROID_KEYSTORE_PASSWORD"
-          test -n "$ASH_ANDROID_KEY_ALIAS"
-          test -n "$ASH_ANDROID_KEY_PASSWORD"
-          printf '%s' "$ASH_ANDROID_KEYSTORE_B64" | base64 --decode > app/ash-release.jks
-          cat >> app/build.gradle <<'GRADLE'
-          android {
-            signingConfigs {
-              ashRelease {
-                storeFile file('ash-release.jks')
-                storePassword System.getenv('ASH_ANDROID_KEYSTORE_PASSWORD')
-                keyAlias System.getenv('ASH_ANDROID_KEY_ALIAS')
-                keyPassword System.getenv('ASH_ANDROID_KEY_PASSWORD')
-              }
-            }
-            buildTypes { release { signingConfig signingConfigs.ashRelease } }
+          set -euo pipefail
+          umask 077
+          : "${ASH_ANDROID_KEYSTORE_B64:?}" "${ASH_ANDROID_KEYSTORE_PASSWORD:?}" "${ASH_ANDROID_KEY_ALIAS:?}" "${ASH_ANDROID_KEY_PASSWORD:?}"
+          cd "$RUNNER_TEMP"
+          trap 'rm -f ash-release.jks' EXIT
+          printf '%s' "$ASH_ANDROID_KEYSTORE_B64" | base64 --decode > ash-release.jks
+          unset ASH_ANDROID_KEYSTORE_B64
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          sign() {
+            "$bt/apksigner" sign --ks ash-release.jks --ks-key-alias "$ASH_ANDROID_KEY_ALIAS" \
+              --ks-pass env:ASH_ANDROID_KEYSTORE_PASSWORD --key-pass env:ASH_ANDROID_KEY_PASSWORD \
+              --v4-signing-enabled false --out "$2" "$1"
           }
-          GRADLE
-
-      - name: assemble signed release
+          sign app-unsigned.apk ash-driver-v4.3.0-signed.apk
+          signer=$("$bt/apksigner" verify --print-certs ash-driver-v4.3.0-signed.apk | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print tolower($NF)}')
+          test "$signer" = a8371f1764a6b55721c145433ef27813454b1061c13d43d245bde8dc73cc6e39
+          # Android requires matching certificates for instrumentation. Test-only, never distributed.
+          sign test-unsigned.apk test.apk
+      - name: Verify the signed update on Android 16 offline before allowing download
         if: github.event_name == 'workflow_dispatch'
-        working-directory: android/android
         env:
-          ASH_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ASH_ANDROID_KEYSTORE_PASSWORD }}
-          ASH_ANDROID_KEY_ALIAS: ${{ secrets.ASH_ANDROID_KEY_ALIAS }}
-          ASH_ANDROID_KEY_PASSWORD: ${{ secrets.ASH_ANDROID_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon assembleRelease
-
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
-        with:
-          name: ash-driver-debug-build-check
-          path: android/android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
+          V41_APK: ${{ runner.temp }}/old.apk
+          V43_APK: ${{ runner.temp }}/ash-driver-v4.3.0-signed.apk
+          TEST_APK: ${{ runner.temp }}/test.apk
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$V43_APK"
+          bash android/test/upgrade/ci-emulator.sh
+          sha256sum "$V43_APK"
+      - name: Remove private test files even on failure
+        if: always() && github.event_name == 'workflow_dispatch'
+        run: rm -f "$RUNNER_TEMP/ash-release.jks" "$RUNNER_TEMP/test.apk" "$RUNNER_TEMP/test-unsigned.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success() && github.event_name == 'workflow_dispatch'
         with:
           name: ash-driver-signed-release-apk
-          path: android/android/app/build/outputs/apk/release/*.apk
+          path: ${{ runner.temp }}/ash-driver-v4.3.0-signed.apk
           if-no-files-found: error

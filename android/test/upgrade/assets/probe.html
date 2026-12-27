@@ -1,0 +1,63 @@
+<!doctype html>
+<html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Offline synthetic upgrade test</title>
+<script>
+(async () => {
+  const mode = '__MODE__'
+  const shift = 'ci-ash-test-shift'
+  const user = 'ci-ash-test-user'
+  const draftKey = 'ash.cash.vehicle:' + user + ':' + shift + ':start'
+  const slot = 'cash:' + user + ':odometer'
+  const key = encodeURIComponent(shift) + ':start:' + encodeURIComponent(slot)
+  const draft = JSON.stringify({odo: '1683', anomaly:'', odometerMediaId: 'ci-earlier-media',
+    packs:{'ci-battery':{percent:'83', unavailable:false, mediaId:'ci-bms-media'}}})
+  const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), c=>c.charCodeAt(0))
+  const check=(condition, why)=>{ if(!condition) throw new Error(why) }
+  const store = 'pending-evidence'
+  check(window.origin === 'https://ash-driver.vercel.app', 'origin')
+  check(['write','before','after'].includes(mode), 'mode')
+  const write = mode === 'write'
+  if (write) check(localStorage.length === 0, 'not_clean')
+  const db = await new Promise((ok,fail)=>{
+    const req = indexedDB.open('ash-driver-evidence', 1)
+    req.onupgradeneeded = () => {
+      if(!write) {req.transaction.abort(); return}
+      req.result.createObjectStore(store, {keyPath:'key'})
+    }
+    req.onerror = req.onblocked = ()=>fail(new Error('db_open'))
+    req.onsuccess = ()=>ok(req.result)
+  })
+  if(write){
+    const stamp = Date.now()
+    const row = { version:2, key, shiftId:shift, package:'start', slot, generationId:'ci-replacement-1',
+      acceptedAttachmentToken:null, fileName:'synthetic.png', mimeType:'image/png', lastModified:stamp,
+      createdAt:stamp, savedAt:stamp, bytes:bytes.buffer }
+    await new Promise((ok,fail)=>{
+      const tx = db.transaction(store, 'readwrite', {durability:'strict'})
+      tx.oncomplete = ok
+      tx.onerror = tx.onabort = ()=>fail(new Error('db_write'))
+      tx.objectStore(store).add(row)
+    })
+    localStorage.setItem(draftKey, draft)
+  }
+  check(localStorage.getItem(draftKey) === draft, 'draft')
+  const row = await new Promise((ok,fail)=>{
+    const req = db.transaction(store,'readonly').objectStore(store).get(key)
+    req.onsuccess = ()=>ok(req.result)
+    req.onerror = ()=>fail(new Error('db_read'))
+  })
+  db.close()
+  check(row && row.version===2 && row.shiftId===shift && row.package==='start' && row.slot===slot &&
+    row.key===key && row.generationId==='ci-replacement-1' && row.fileName==='synthetic.png' &&
+    row.mimeType==='image/png' && Number.isFinite(row.createdAt) && row.savedAt===row.createdAt, 'metadata')
+  check(row.bytes instanceof ArrayBuffer && row.bytes.byteLength === bytes.length &&
+    new Uint8Array(row.bytes).every((n,i)=>n===bytes[i]), 'image')
+  console.log('ASH_UPGRADE_OK_' + mode)
+})().catch(err => {
+  const allowed=['origin','mode','not_clean','db_open','db_write','draft','db_read','metadata','image']
+  console.log('ASH_UPGRADE_FAIL_' + (allowed.includes(err.message)?err.message:'storage'))
+})
+</script>
+</html>

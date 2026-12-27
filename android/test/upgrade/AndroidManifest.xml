@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.ashdelivery.ciupgradetest" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="36" android:targetSdkVersion="36" />
+    <application android:testOnly="true" android:allowBackup="false" android:hasCode="true" />
+    <instrumentation android:name="com.ashdelivery.ciupgradetest.Probe"
+        android:targetPackage="com.ashdelivery.driver.diagnostic" android:functionalTest="true" />
+</manifest>
